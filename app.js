@@ -1,0 +1,1457 @@
+(function () {
+  'use strict';
+
+  var $ = function (s, r) { return (r || document).querySelector(s); };
+  var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
+
+  var VERSION = '1.0.0';
+  var K = {
+    favs: 'nl_favs',
+    hist: 'nl_history',
+    sources: 'nl_sources',
+    theme: 'nl_theme',
+    builtin: 'nl_cat_builtin',
+    srcCache: 'nl_src_cache_',
+    matches: 'nl_matches_'
+  };
+  var THEMES = [
+    { id: 'violet', a: '#7b5cff', b: '#16c7a6', label: 'بنفسجي' },
+    { id: 'teal', a: '#0fb9a5', b: '#3ad1ff', label: 'تركوازي' },
+    { id: 'gold', a: '#f0b53c', b: '#ff7a59', label: 'ذهبي' },
+    { id: 'rose', a: '#ff4d7d', b: '#ff9f43', label: 'وردي' },
+    { id: 'blue', a: '#3d7bff', b: '#5ce1e6', label: 'أزرق' }
+  ];
+
+  var S = {
+    builtin: [], user: [], channels: [], byId: new Map(),
+    view: 'home', cat: 'all', query: '', limit: 60,
+    favs: new Set(), hist: [], sources: [],
+    matches: null, matchesLoading: false, matchesErr: '', matchesDate: '',
+    ready: false, bootErr: ''
+  };
+
+  var P = {
+    ch: null, list: [], si: 0, hls: null, wd: null, rb: null, gen: 0, curGen: 0,
+    passes: 0, mediaRec: false, playing: false, mode: 'direct',
+    open: false, wake: null, drawerOpen: false, pushed: false, drawerQ: ''
+  };
+
+  /* ================= helpers ================= */
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function norm(s) {
+    return String(s == null ? '' : s).toLowerCase()
+      .replace(/[ً-ْٰـ]/g, '')
+      .replace(/[أإآٱ]/g, 'ا')
+      .replace(/[ىئ]/g, 'ي')
+      .replace(/ؤ/g, 'و')
+      .replace(/ة/g, 'ه')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function safeUrl(u) {
+    u = String(u == null ? '' : u).trim();
+    return /^https?:\/\//i.test(u) ? u : '';
+  }
+
+  function lsGet(key, def) {
+    try { var v = localStorage.getItem(key); return v == null ? def : JSON.parse(v); } catch (e) { return def; }
+  }
+  function lsSet(key, val) {
+    try { localStorage.setItem(key, JSON.stringify(val)); return true; } catch (e) { return false; }
+  }
+  function lsRaw(key) {
+    try { return localStorage.getItem(key); } catch (e) { return null; }
+  }
+
+  function toast(msg, ms) {
+    var t = $('#toast');
+    if (!t) return;
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(function () { t.classList.remove('show'); }, ms || 2200);
+  }
+
+  function firstLetter(name) {
+    var s = String(name || '').trim();
+    return s ? s.charAt(0) : 'ق';
+  }
+
+  function logoHtml(name, logo) {
+    var l = safeUrl(logo);
+    return '<span class="ph">' + esc(firstLetter(name)) + '</span>' +
+      (l ? '<img src="' + esc(l) + '" alt="" loading="lazy" onerror="this.remove()">' : '');
+  }
+
+  /* ================= storage: favs / hist / sources ================= */
+
+  function loadFavs() {
+    var a = lsGet(K.favs, []);
+    S.favs = new Set(Array.isArray(a) ? a : []);
+  }
+  function saveFavs() { lsSet(K.favs, Array.from(S.favs)); }
+  function toggleFav(id) {
+    if (S.favs.has(id)) S.favs.delete(id); else S.favs.add(id);
+    saveFavs();
+  }
+
+  function loadHist() {
+    var a = lsGet(K.hist, []);
+    S.hist = Array.isArray(a) ? a : [];
+  }
+  function saveHist() { lsSet(K.hist, S.hist.slice(0, 30)); }
+  function addHistory(id) {
+    if (!id) return;
+    S.hist = [id].concat(S.hist.filter(function (x) { return x !== id; })).slice(0, 30);
+    saveHist();
+  }
+
+  function loadSources() {
+    var a = lsGet(K.sources, []);
+    S.sources = Array.isArray(a) ? a.filter(function (s) { return s && s.id && s.url; }) : [];
+  }
+  function saveSources() { lsSet(K.sources, S.sources); }
+
+  /* ================= catalog ================= */
+
+  function mapBuiltin(raw) {
+    var out = [];
+    (raw || []).forEach(function (c) {
+      if (!c) return;
+      var st = (c.streams || []).map(function (x) {
+        return typeof x === 'string' ? { u: x, q: '', ua: '', rf: '' }
+          : { u: x.u || '', q: x.q || '', ua: x.ua || '', rf: x.rf || '' };
+      }).filter(function (x) { return safeUrl(x.u); });
+      if (!st.length) return;
+      out.push({
+        id: 'b::' + (c.id || c.name),
+        name: c.name || 'قناة',
+        logo: safeUrl(c.logo),
+        cat: c.cat || 'عامة',
+        country: c.country || '',
+        alt: Array.isArray(c.alt) ? c.alt : [],
+        streams: st,
+        src: null
+      });
+    });
+    return out;
+  }
+
+  function packList(list) {
+    return list.map(function (c) {
+      return {
+        n: c.name, l: c.logo || '', c: c.cat || 'عامة',
+        s: c.streams.map(function (st) {
+          return (st.q || st.ua || st.rf) ? [st.u, st.q || '', st.ua || '', st.rf || ''] : st.u;
+        })
+      };
+    });
+  }
+
+  function unpackList(packed, src) {
+    var out = [];
+    (packed || []).forEach(function (c) {
+      if (!c || !c.n) return;
+      var streams = (c.s || []).map(function (st) {
+        return typeof st === 'string' ? { u: st, q: '', ua: '', rf: '' }
+          : { u: st[0], q: st[1] || '', ua: st[2] || '', rf: st[3] || '' };
+      }).filter(function (x) { return safeUrl(x.u); });
+      if (!streams.length) return;
+      out.push({
+        id: src.id + '::' + c.n, name: c.n, logo: safeUrl(c.l),
+        cat: c.c || 'عامة', country: '', streams: streams, src: src.id
+      });
+    });
+    return out;
+  }
+
+  function rebuildUser() {
+    S.user = [];
+    S.sources.forEach(function (src) {
+      var raw = lsRaw(K.srcCache + src.id);
+      if (!raw) return;
+      try { S.user = S.user.concat(unpackList(JSON.parse(raw), src)); } catch (e) { /* ignore */ }
+    });
+  }
+
+  function rebuildIndex() {
+    S.channels = S.builtin.concat(S.user);
+    S.byId = new Map();
+    S.channels.forEach(function (c) {
+      if (S.byId.has(c.id)) return;
+      c._q = norm(c.name) + ' ' + norm(c.cat) + ' ' + norm(c.country) + ' ' + norm((c.alt || []).join(' '));
+      c._qn = norm(c.name);
+      S.byId.set(c.id, c);
+    });
+  }
+
+  function loadBuiltin(force) {
+    return fetchText('data/channels.json').then(function (txt) {
+      var raw = JSON.parse(txt);
+      var list = mapBuiltin(raw);
+      if (!list.length) throw new Error('empty');
+      S.builtin = list;
+      S.bootErr = '';
+      try { localStorage.setItem(K.builtin, txt); } catch (e) { /* quota */ }
+    }).catch(function () {
+      if (!S.builtin.length) {
+        var cached = lsRaw(K.builtin);
+        if (cached) {
+          try {
+            var list = mapBuiltin(JSON.parse(cached));
+            if (list.length) { S.builtin = list; S.bootErr = ''; return; }
+          } catch (e) { /* ignore */ }
+        }
+        S.bootErr = 'تعذّر تحميل كتالوج القنوات. تحقق من اتصالك بالإنترنت ثم أعد المحاولة.';
+      }
+    });
+  }
+
+  /* ================= network ================= */
+
+  function getCapHttp() {
+    try {
+      if (!window.Capacitor) return null;
+      if (window.Capacitor.Plugins && window.Capacitor.Plugins.CapacitorHttp) return window.Capacitor.Plugins.CapacitorHttp;
+      if (window.Capacitor.registerPlugin) return window.Capacitor.registerPlugin('CapacitorHttp');
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function fetchText(url) {
+    var ctl = window.AbortController ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctl) try { ctl.abort(); } catch (e) {} }, 25000);
+    var opts = { cache: 'no-store' };
+    if (ctl) opts.signal = ctl.signal;
+    return fetch(url, opts).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.text();
+    }).catch(function (err) {
+      var cap = getCapHttp();
+      if (!cap) throw err;
+      return cap.get({ url: url, responseType: 'text', headers: { 'Cache-Control': 'no-cache' } }).then(function (res) {
+        if (!res) throw err;
+        if (res.data && typeof res.data === 'object') return JSON.stringify(res.data);
+        if (typeof res.data === 'string' && (res.status === 200 || res.status === 0 || !res.status)) return res.data;
+        throw new Error('HTTP ' + (res.status || 0));
+      });
+    }).then(function (txt) {
+      clearTimeout(timer);
+      return txt;
+    }, function (e) {
+      clearTimeout(timer);
+      throw e;
+    });
+  }
+
+  /* ================= source parsing ================= */
+
+  function addToMap(map, name, logo, cat, streams) {
+    var key = norm(name) || name;
+    var c = map.get(key);
+    if (!c) {
+      c = { name: name, logo: logo || '', cat: cat || 'عامة', streams: [] };
+      map.set(key, c);
+    }
+    if (!c.logo && logo) c.logo = logo;
+    if ((!c.cat || c.cat === 'عامة') && cat && cat !== 'عامة') c.cat = cat;
+    streams.forEach(function (st) {
+      if (c.streams.length >= 8) return;
+      if (c.streams.some(function (x) { return x.u === st.u; })) return;
+      c.streams.push({ u: st.u, q: st.q || '', ua: st.ua || '', rf: st.rf || '' });
+    });
+  }
+
+  function parseM3U(text) {
+    var lines = String(text || '').split(/\r?\n/);
+    var map = new Map();
+    var cur = null, ua = '', rf = '';
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (!line) continue;
+      if (line.slice(0, 7).toUpperCase() === '#EXTINF') {
+        var attrs = {};
+        var re = /([a-zA-Z0-9_-]+)="([^"]*)"/g, m;
+        while ((m = re.exec(line))) attrs[m[1].toLowerCase()] = m[2];
+        var comma = -1, inQ = false;
+        for (var k = 0; k < line.length; k++) {
+          var ch = line.charAt(k);
+          if (ch === '"') inQ = !inQ;
+          else if (ch === ',' && !inQ) { comma = k; break; }
+        }
+        var name = comma >= 0 ? line.slice(comma + 1).trim() : '';
+        if (!name) name = attrs['tvg-name'] || 'قناة';
+        cur = {
+          name: name,
+          logo: safeUrl(attrs['tvg-logo'] || ''),
+          cat: (attrs['group-title'] || 'عامة').trim() || 'عامة'
+        };
+        ua = ''; rf = '';
+        continue;
+      }
+      if (line.charAt(0) === '#') {
+        var um = line.match(/^#EXTVLCOPT:http-user-agent=(.+)$/i);
+        if (um) ua = um[1].trim();
+        var rm = line.match(/^#EXTVLCOPT:http-referr?er=(.+)$/i);
+        if (rm) rf = rm[1].trim();
+        var km = line.match(/^#KODIPROP:(?:inputstream\.adaptive\.)?(?:httpheaders|requestheaders)=(.+)$/i);
+        if (km) {
+          var ku = km[1].match(/User-Agent=([^&\s]+)/i); if (ku) ua = ku[1];
+          var kr = km[1].match(/Referer=([^&\s]+)/i); if (kr) rf = kr[1];
+        }
+        continue;
+      }
+      var url = line, xua = ua, xrf = rf;
+      var pipe = url.indexOf('|');
+      if (pipe >= 0) {
+        var qs = url.slice(pipe + 1);
+        url = url.slice(0, pipe);
+        qs.split('&').forEach(function (p) {
+          var eq = p.indexOf('=');
+          if (eq < 0) return;
+          var kk = p.slice(0, eq).toLowerCase();
+          var vv = p.slice(eq + 1);
+          try { vv = decodeURIComponent(vv); } catch (e) { /* keep raw */ }
+          if (kk === 'user-agent') xua = vv;
+          else if (kk === 'referer' || kk === 'referrer') xrf = vv;
+        });
+      }
+      if (cur && safeUrl(url)) {
+        addToMap(map, cur.name, cur.logo, cur.cat, [{ u: url, q: '', ua: xua, rf: xrf }]);
+      }
+      cur = null; ua = ''; rf = '';
+    }
+    return Array.from(map.values());
+  }
+
+  function parseJSONSource(text) {
+    var j;
+    try { j = JSON.parse(text); } catch (e) { return []; }
+    var arr = Array.isArray(j) ? j : (j && (j.channels || j.list || j.data || j.items)) || [];
+    if (!Array.isArray(arr)) return [];
+    var map = new Map();
+    arr.forEach(function (it) {
+      if (!it || typeof it !== 'object') return;
+      var name = String(it.name || it.title || it.n || '').trim();
+      if (!name) return;
+      var cat = String(it.cat || it.group || it.category || it.c || 'عامة').trim() || 'عامة';
+      var logo = safeUrl(it.logo || it.icon || it.l || '');
+      var streams = [];
+      if (Array.isArray(it.streams)) {
+        streams = it.streams.map(function (s) {
+          return typeof s === 'string' ? { u: s, q: '' }
+            : { u: s.u || s.url || s.url_stream || '', q: s.q || '', ua: s.ua || '', rf: s.rf || '' };
+        });
+      } else if (it.url || it.u) {
+        streams = [{ u: it.url || it.u, q: it.q || '' }];
+      }
+      streams = streams.filter(function (s) { return safeUrl(s.u); });
+      if (!streams.length) return;
+      addToMap(map, name, logo, cat, streams);
+    });
+    return Array.from(map.values());
+  }
+
+  function fetchSourceList(src) {
+    return fetchText(src.url).then(function (txt) {
+      var t = String(txt || '').replace(/^﻿/, '').replace(/^\s+/, '');
+      var list = [];
+      if (t.charAt(0) === '[' || t.charAt(0) === '{') {
+        list = parseJSONSource(txt);
+      }
+      if (!list.length) list = parseM3U(txt);
+      return list;
+    });
+  }
+
+  function kindLabel(k) {
+    return k === 'xtream' ? 'Xtream' : k === 'json' ? 'JSON' : 'M3U';
+  }
+
+  /* ================= views ================= */
+
+  function categoryCounts(list) {
+    var m = new Map();
+    list.forEach(function (c) {
+      var k = c.cat || 'عامة';
+      m.set(k, (m.get(k) || 0) + 1);
+    });
+    return Array.from(m.entries()).sort(function (a, b) { return b[1] - a[1]; });
+  }
+
+  function cardHtml(c) {
+    var fav = S.favs.has(c.id);
+    return '<button class="ch-card" data-open="' + esc(c.id) + '">' +
+      '<span class="live-dot"><i></i>مباشر</span>' +
+      '<span class="fav-mark' + (fav ? ' on' : '') + '"><svg viewBox="0 0 24 24"><path d="M12 20s-7-4.35-7-9.5A3.9 3.9 0 0112 7.8 3.9 3.9 0 0119 10.5C19 15.65 12 20 12 20z"/></svg></span>' +
+      '<span class="ch-logo">' + logoHtml(c.name, c.logo) + '</span>' +
+      '<span class="ch-name">' + esc(c.name) + '</span>' +
+      '<span class="ch-meta">' + esc([c.cat, c.country].filter(Boolean).join(' • ') || 'قناة') + '</span>' +
+      '</button>';
+  }
+
+  function rowSection(title, list, btnHtml) {
+    if (!list.length) return '';
+    return '<div class="sec-head"><h2>' + esc(title) + '</h2>' + (btnHtml || '') + '</div>' +
+      '<div class="row">' + list.map(cardHtml).join('') + '</div>';
+  }
+
+  function loadingHtml(text) {
+    return '<div class="empty"><div class="p-loading" style="justify-content:center"><span></span><span></span><span></span></div><p style="margin-top:14px">' + esc(text) + '</p></div>';
+  }
+
+  function renderHome() {
+    if (!S.ready && !S.channels.length) return loadingHtml('جاري تحميل القنوات...');
+    if (S.bootErr && !S.channels.length) {
+      return '<div class="empty"><p>' + esc(S.bootErr) + '</p><button class="btn acc" data-act="reload-cat">إعادة المحاولة</button></div>';
+    }
+    var chs = S.channels;
+    var withLogo = chs.filter(function (c) { return c.logo; });
+    var pool = withLogo.length ? withLogo : chs;
+    var feat = (S.hist.length && S.byId.get(S.hist[0])) || pool[Math.floor(Date.now() / 86400000) % Math.max(pool.length, 1)] || chs[0];
+    if (!feat) return loadingHtml('جاري تحميل القنوات...');
+
+    var cats = categoryCounts(chs);
+    var favCount = chs.filter(function (c) { return S.favs.has(c.id); }).length;
+
+    var html = '';
+    html += '<section class="hero">' +
+      '<span class="hero-tag"><i></i>بث مباشر الآن</span>' +
+      '<div class="hero-body">' +
+      '<div class="hero-logo">' + logoHtml(feat.name, feat.logo) + '</div>' +
+      '<div class="hero-info">' +
+      '<h2>' + esc(feat.name) + '</h2>' +
+      '<p>' + esc([feat.cat, feat.country].filter(Boolean).join(' • ') || 'قناة مباشرة') + '</p>' +
+      '<button class="hero-play" data-open="' + esc(feat.id) + '"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>شاهد الآن</button>' +
+      '</div></div></section>';
+
+    html += '<div class="stats">' +
+      '<div class="stat"><b>' + chs.length + '</b><span>قناة مباشرة</span></div>' +
+      '<div class="stat"><b>' + cats.length + '</b><span>تصنيف</span></div>' +
+      '<div class="stat"><b>' + favCount + '</b><span>في المفضلة</span></div>' +
+      '</div>';
+
+    var hist = S.hist.map(function (id) { return S.byId.get(id); }).filter(Boolean).slice(0, 16);
+    if (hist.length) {
+      html += rowSection('شاهدت مؤخرًا', hist, '<button class="link" data-act="clear-history-soft">مسح السجل</button>');
+    }
+    var favs = chs.filter(function (c) { return S.favs.has(c.id); }).slice(0, 16);
+    if (favs.length) {
+      html += rowSection('المفضلة', favs, '<button class="link" data-act="tab" data-tab="favorites">عرض الكل</button>');
+    }
+
+    var order = ['أخبار', 'رياضة', 'دينية', 'أفلام', 'أطفال', 'مسلسلات', 'موسيقى', 'ترفيه', 'وثائقية', 'عامة', 'كوميديا', 'ثقافة', 'طبخ', 'تعليم', 'عائلة', 'رسوم', 'أعمال', 'كلاسيك'];
+    var catMap = new Map(cats);
+    var ordered = [];
+    order.forEach(function (k) { if (catMap.has(k)) { ordered.push(k); catMap.delete(k); } });
+    catMap.forEach(function (v, k) { ordered.push(k); });
+    ordered.slice(0, 9).forEach(function (k) {
+      var list = chs.filter(function (c) { return (c.cat || 'عامة') === k; }).slice(0, 16);
+      html += rowSection(k, list, '<button class="link" data-act="go-cat" data-cat="' + esc(k) + '">عرض الكل</button>');
+    });
+
+    if (S.sources.length === 0) {
+      html += '<div class="panel" style="margin-top:18px"><h3>وسّع قنواتك</h3>' +
+        '<p class="hint">لديك قائمة M3U أو حساب Xtream؟ أضف أي مصدر من الإعدادات وستظهر كل قنواته داخل التطبيق فورًا.</p>' +
+        '<div style="margin-top:10px"><button class="btn acc sm" data-act="tab" data-tab="settings">إضافة مصدر</button></div></div>';
+    }
+    return html;
+  }
+
+  function filterChannels() {
+    var list = S.channels;
+    if (S.cat !== 'all') list = list.filter(function (c) { return (c.cat || 'عامة') === S.cat; });
+    var q = norm(S.query);
+    if (q) list = list.filter(function (c) { return c._q && c._q.indexOf(q) !== -1; });
+    return list;
+  }
+
+  function renderChannels() {
+    if (!S.ready && !S.channels.length) return loadingHtml('جاري تحميل القنوات...');
+    var cats = categoryCounts(S.channels);
+    var chips = '<button class="chip' + (S.cat === 'all' ? ' on' : '') + '" data-cat="all">الكل <b>' + S.channels.length + '</b></button>' +
+      cats.map(function (e) {
+        return '<button class="chip' + (S.cat === e[0] ? ' on' : '') + '" data-cat="' + esc(e[0]) + '">' + esc(e[0]) + ' <b>' + e[1] + '</b></button>';
+      }).join('');
+    return '<div class="search-box">' +
+      '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>' +
+      '<input id="ch-q" type="search" placeholder="ابحث عن قناة أو تصنيف أو دولة..." value="' + esc(S.query) + '" autocomplete="off" />' +
+      '<button class="clear" data-act="clear-q" aria-label="مسح"' + (S.query ? '' : ' style="display:none"') + '>✕</button>' +
+      '</div>' +
+      '<div class="chips" id="ch-chips">' + chips + '</div>' +
+      '<div class="count-line" id="ch-count"></div>' +
+      '<div class="grid" id="ch-grid"></div>';
+  }
+
+  function updateChannelsGrid() {
+    var grid = $('#ch-grid');
+    if (!grid) return;
+    var list = filterChannels();
+    var cnt = $('#ch-count');
+    var shown = list.slice(0, S.limit);
+    if (cnt) cnt.textContent = 'عرض ' + shown.length + ' من ' + list.length + ' قناة';
+    if (!list.length) {
+      grid.innerHTML = '<div class="empty" style="grid-column:1/-1"><p>لا توجد قنوات مطابقة للبحث</p><button class="btn ghost" data-act="reset-filters">مسح البحث والفلتر</button></div>';
+      return;
+    }
+    var html = shown.map(cardHtml).join('');
+    if (list.length > shown.length) {
+      html += '<div style="grid-column:1/-1;text-align:center;margin-top:8px"><button class="btn ghost" data-act="more">تحميل المزيد (' + (list.length - shown.length) + ')</button></div>';
+    }
+    grid.innerHTML = html;
+  }
+
+  function mapEvents(ev) {
+    return (ev || []).map(function (e) {
+      if (!e || !e.strEvent) return null;
+      var ts = NaN;
+      if (e.strTimestamp) {
+        var s = String(e.strTimestamp);
+        ts = Date.parse(/Z|[+-]\d\d:?\d\d$/.test(s) ? s : s + 'Z');
+      }
+      if (isNaN(ts) && e.dateEvent) {
+        ts = Date.parse(e.dateEvent + 'T' + (e.strTime || '00:00:00') + 'Z');
+      }
+      if (isNaN(ts)) ts = Date.now();
+      var d = new Date(ts);
+      var time = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+      var hs = e.intHomeScore, as = e.intAwayScore;
+      var score = (hs != null && hs !== '' && as != null && as !== '') ? (hs + ' - ' + as) : '';
+      var st = e.strStatus || '';
+      var finished = /finished|aet|pen|ft/i.test(st) || e.strPostponed === 'yes';
+      var live = !finished && ts <= Date.now() && Date.now() <= ts + 150 * 60000;
+      return {
+        ts: ts, time: time,
+        home: e.strHomeTeam || '', away: e.strAwayTeam || '',
+        league: e.strLeague || '', status: st, score: score, live: live
+      };
+    }).filter(Boolean).sort(function (a, b) { return a.ts - b.ts; });
+  }
+
+  function matchHtml(m) {
+    return '<div class="match' + (m.live ? ' live' : '') + '">' +
+      '<div class="time"><b>' + esc(m.time) + '</b><span>' + (m.live ? 'مباشر الآن' : 'توقيت محلي') + '</span></div>' +
+      '<div class="teams"><b>' + esc(m.home) + ' <span style="color:var(--muted)">×</span> ' + esc(m.away) + '</b>' +
+      '<span>' + esc(m.league) + (m.status ? ' • ' + esc(m.status) : '') + '</span></div>' +
+      (m.score ? '<div class="score" dir="ltr">' + esc(m.score) + '</div>' : '') +
+      '</div>';
+  }
+
+  function renderMatches() {
+    var dateStr = new Date().toLocaleDateString('ar-EG', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+    var body;
+    if (S.matchesLoading || S.matches === null) {
+      body = '<div class="panel" style="text-align:center"><div class="p-loading" style="justify-content:center"><span></span><span></span><span></span></div><p class="hint" style="margin-top:10px">جاري جلب مباريات اليوم...</p></div>';
+    } else if (S.matchesErr && !S.matches.length) {
+      body = '<div class="empty"><p>' + esc(S.matchesErr) + '</p><button class="btn acc" data-act="load-matches">إعادة المحاولة</button></div>';
+    } else if (S.matches.length) {
+      body = S.matches.map(matchHtml).join('');
+    } else {
+      body = '<div class="empty"><p>لا توجد مباريات كرة قدم مسجّلة اليوم.</p><button class="btn acc" data-act="load-matches">تحديث</button></div>';
+    }
+    return '<div class="sec-head"><h2>مباريات اليوم</h2><button class="link" data-act="load-matches">تحديث</button></div>' +
+      '<div class="panel" style="margin-top:0">' +
+      '<h3><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v4M16 3v4M3 10h18"/></svg>' + esc(dateStr) + '</h3>' +
+      '<p class="hint">مواعيد المباريات بتوقيت جهازك. اضغط «القنوات الرياضية» لمشاهدة الناقل.</p>' +
+      '<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">' +
+      '<button class="btn acc sm" data-act="go-cat" data-cat="رياضة">القنوات الرياضية</button>' +
+      '<button class="btn ghost sm" data-act="go-cat" data-cat="all">كل القنوات</button>' +
+      '</div></div>' + body +
+      '<p class="hint" style="margin:14px 4px;text-align:center">المباريات من قاعدة بيانات TheSportsDB المجانية</p>';
+  }
+
+  function loadMatches(force) {
+    if (S.matchesLoading) return;
+    var now = new Date();
+    var key = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0');
+    var cacheKey = K.matches + key;
+    if (!force) {
+      var cached = lsGet(cacheKey, null);
+      if (cached && Array.isArray(cached.e) && (Date.now() - (cached.t || 0)) < 10 * 60000) {
+        S.matches = cached.e;
+        S.matchesErr = '';
+        if (S.view === 'matches') render();
+        return;
+      }
+    }
+    S.matchesDate = key;
+    S.matchesLoading = true;
+    S.matchesErr = '';
+    if (S.view === 'matches') render();
+    fetchText('https://www.thesportsdb.com/api/v1/json/123/eventsday.php?d=' + key + '&s=Soccer').then(function (txt) {
+      var j = JSON.parse(txt);
+      var list = mapEvents((j && j.events) || []);
+      S.matches = list;
+      lsSet(cacheKey, { t: Date.now(), e: list });
+    }).catch(function () {
+      if (S.matches && S.matches.length) {
+        toast('تعذّر تحديث المباريات');
+      } else {
+        S.matches = [];
+        S.matchesErr = 'تعذّر جلب المباريات. تحقق من اتصالك بالإنترنت.';
+      }
+    }).then(function () {
+      S.matchesLoading = false;
+      if (S.view === 'matches') render();
+    });
+  }
+
+  function renderFavorites() {
+    var list = S.channels.filter(function (c) { return S.favs.has(c.id); });
+    if (!list.length) {
+      return '<div class="sec-head"><h2>المفضلة</h2></div>' +
+        '<div class="empty"><p>لا توجد قنوات في المفضلة بعد.<br>افتح أي قناة واضغط رمز القلب لإضافتها هنا.</p>' +
+        '<button class="btn acc" data-act="tab" data-tab="channels">تصفح القنوات</button></div>';
+    }
+    return '<div class="sec-head"><h2>المفضلة</h2><span class="count-line">' + list.length + ' قناة</span></div>' +
+      '<div class="grid">' + list.map(cardHtml).join('') + '</div>';
+  }
+
+  function renderSettings() {
+    var th = currentTheme();
+    var sw = THEMES.map(function (t) {
+      return '<button class="swatch' + (th === t.id ? ' on' : '') + '" data-act="set-theme" data-theme="' + t.id + '" title="' + esc(t.label) + '" style="background:#0b0e20"><i style="background:linear-gradient(135deg,' + t.a + ',' + t.b + ')"></i></button>';
+    }).join('');
+
+    var srcHtml = '<div class="src-item"><div class="info"><b>الكتالوج العام</b><span>' + S.builtin.length + ' قناة عربية • يتحدث تلقائيًا</span></div><span class="badge">مدمج</span></div>';
+    S.sources.forEach(function (s) {
+      srcHtml += '<div class="src-item"><div class="info"><b>' + esc(s.name || 'مصدر') + '</b><span>' + esc(String(s.count || 0)) + ' قناة • ' + esc(kindLabel(s.kind)) + '</span></div>' +
+        '<div style="display:flex;gap:6px">' +
+        '<button class="btn ghost sm" data-act="refresh-source" data-id="' + esc(s.id) + '">تحديث</button>' +
+        '<button class="btn danger sm" data-act="del-source" data-id="' + esc(s.id) + '">حذف</button>' +
+        '</div></div>';
+    });
+
+    var cats = categoryCounts(S.channels).length;
+    var favCount = S.channels.filter(function (c) { return S.favs.has(c.id); }).length;
+
+    return '<div class="sec-head"><h2>الإعدادات</h2></div>' +
+
+      '<div class="panel">' +
+      '<h3><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>إضافة مصدر قنوات</h3>' +
+      '<p class="hint">أضف قائمة M3U/M3U8 أو حساب Xtream Codes أو رابط JSON — أي عدد من القنوات والمصادر بلا حد.</p>' +
+      '<div class="field"><label>نوع المصدر</label>' +
+      '<select id="src-kind">' +
+      '<option value="m3u">قائمة M3U / M3U8 (رابط مباشر)</option>' +
+      '<option value="xtream">Xtream Codes (سيرفر + مستخدم + كلمة مرور)</option>' +
+      '<option value="json">رابط JSON</option>' +
+      '</select></div>' +
+      '<div class="field"><label>اسم المصدر (اختياري)</label><input id="src-name" type="text" placeholder="مثال: قنواتي" /></div>' +
+      '<div class="field" id="f-url"><label>رابط القائمة</label><input id="src-url" type="url" dir="ltr" placeholder="https://example.com/playlist.m3u" /></div>' +
+      '<div id="f-xtream" class="hidden">' +
+      '<div class="field"><label>عنوان السيرفر</label><input id="src-host" type="text" dir="ltr" placeholder="http://server.example.com:8080" /></div>' +
+      '<div class="field"><label>اسم المستخدم</label><input id="src-user" type="text" dir="ltr" placeholder="username" /></div>' +
+      '<div class="field"><label>كلمة المرور</label><input id="src-pass" type="text" dir="ltr" placeholder="password" /></div>' +
+      '</div>' +
+      '<div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">' +
+      '<button class="btn acc" data-act="add-source" id="src-add">إضافة وجلب القنوات</button>' +
+      '<button class="btn ghost" data-act="refresh-all">تحديث كل المصادر</button>' +
+      '</div></div>' +
+
+      '<div class="panel">' +
+      '<h3><svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="13" rx="2.5"/><path d="M8 3l4 3 4-3"/></svg>المصادر الحالية</h3>' +
+      srcHtml +
+      '</div>' +
+
+      '<div class="panel">' +
+      '<h3><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 010 18z" fill="currentColor" stroke="none"/></svg>المظهر واللون</h3>' +
+      '<p class="hint">اختر لون التطبيق المفضل لديك.</p>' +
+      '<div class="swatches">' + sw + '</div>' +
+      '</div>' +
+
+      '<div class="panel">' +
+      '<h3><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg>البيانات</h3>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">' +
+      '<button class="btn ghost sm" data-act="clear-history">مسح سجل المشاهدة</button>' +
+      '<button class="btn ghost sm" data-act="clear-favs">مسح المفضلة</button>' +
+      '<button class="btn danger sm" data-act="clear-all-data">مسح الكل وإعادة الضبط</button>' +
+      '</div></div>' +
+
+      '<div class="panel">' +
+      '<h3><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8v.01"/></svg>حول التطبيق</h3>' +
+      '<div class="about-line"><span>اسم التطبيق</span><b>نجوم السعيدة لايف</b></div>' +
+      '<div class="about-line"><span>الإصدار</span><b>' + VERSION + '</b></div>' +
+      '<div class="about-line"><span>القنوات المتاحة</span><b>' + S.channels.length + '</b></div>' +
+      '<div class="about-line"><span>التصنيفات</span><b>' + cats + '</b></div>' +
+      '<div class="about-line"><span>المصادر المضافة</span><b>' + S.sources.length + '</b></div>' +
+      '<div class="about-line"><span>المفضلة</span><b>' + favCount + '</b></div>' +
+      '<p class="hint">الكتالوج العام يجمع قنوات عربية من مصادر بث عامة ومفتوحة، وروابط البث مملوكة لأصحابها وقد تتغير. أضف مصادرك الخاصة (M3U / Xtream / JSON) لتوسيع القنوات بلا حد.</p>' +
+      '</div>';
+  }
+
+  function bindSettings() {
+    var kind = $('#src-kind');
+    if (!kind) return;
+    kind.addEventListener('change', function () {
+      var k = kind.value;
+      var fu = $('#f-url'), fx = $('#f-xtream');
+      if (fu) fu.classList.toggle('hidden', k === 'xtream');
+      if (fx) fx.classList.toggle('hidden', k !== 'xtream');
+    });
+  }
+
+  /* ================= render / navigation ================= */
+
+  function render() {
+    var view = $('#view');
+    if (!view) return;
+    var active = document.activeElement;
+    var keepFocus = active && active.id === 'ch-q';
+
+    if (S.view === 'channels') view.innerHTML = renderChannels();
+    else if (S.view === 'matches') view.innerHTML = renderMatches();
+    else if (S.view === 'favorites') view.innerHTML = renderFavorites();
+    else if (S.view === 'settings') view.innerHTML = renderSettings();
+    else view.innerHTML = renderHome();
+
+    $$('#tabbar .tab').forEach(function (b) {
+      b.classList.toggle('active', b.dataset.tab === S.view);
+    });
+
+    if (S.view === 'channels') {
+      updateChannelsGrid();
+      if (keepFocus) { var q = $('#ch-q'); if (q) { q.focus(); try { q.setSelectionRange(q.value.length, q.value.length); } catch (e) {} } }
+    }
+    if (S.view === 'settings') bindSettings();
+    if (S.view === 'matches' && S.matches === null && !S.matchesLoading) {
+      setTimeout(function () { if (S.view === 'matches' && S.matches === null && !S.matchesLoading) loadMatches(false); }, 0);
+    }
+  }
+
+  function switchView(v) {
+    S.view = v;
+    window.scrollTo(0, 0);
+    render();
+  }
+
+  /* ================= actions ================= */
+
+  function onAddSource(btn) {
+    var kind = $('#src-kind') ? $('#src-kind').value : 'm3u';
+    var name = ($('#src-name') && $('#src-name').value || '').trim();
+    var url = '';
+    if (kind === 'xtream') {
+      var host = ($('#src-host') && $('#src-host').value || '').trim();
+      var u = ($('#src-user') && $('#src-user').value || '').trim();
+      var p = ($('#src-pass') && $('#src-pass').value || '').trim();
+      if (!host || !u || !p) { toast('أدخل عنوان السيرفر واسم المستخدم وكلمة المرور'); return; }
+      if (!/^https?:\/\//i.test(host)) host = 'http://' + host;
+      host = host.replace(/\/+$/, '');
+      url = host + '/get.php?username=' + encodeURIComponent(u) + '&password=' + encodeURIComponent(p) + '&type=m3u_plus&output=ts';
+      if (!name) { try { name = new URL(host).hostname; } catch (e) { name = 'Xtream'; } }
+    } else {
+      url = ($('#src-url') && $('#src-url').value || '').trim();
+      if (!safeUrl(url)) { toast('أدخل رابطًا صحيحًا يبدأ بـ http أو https'); return; }
+      if (!name) { try { name = new URL(url).hostname; } catch (e) { name = 'مصدر قنوات'; } }
+    }
+    var txt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'جاري الجلب...';
+    fetchSourceList({ kind: kind, url: url }).then(function (list) {
+      if (!list.length) throw new Error('empty');
+      var id = 's' + Date.now().toString(36) + Math.floor(Math.random() * 46656).toString(36);
+      var src = { id: id, name: String(name).slice(0, 60), kind: kind, url: url, count: list.length, updatedAt: Date.now() };
+      var cached = lsSet(K.srcCache + id, packList(list));
+      S.sources.push(src);
+      saveSources();
+      rebuildUser();
+      rebuildIndex();
+      toast('تمت إضافة ' + list.length + ' قناة من «' + src.name + '»' + (cached ? '' : ' (بدون تخزين مؤقت)'), 3200);
+      S.view = 'channels'; S.cat = 'all'; S.query = ''; S.limit = 60;
+      window.scrollTo(0, 0);
+      render();
+    }).catch(function () {
+      btn.disabled = false;
+      btn.textContent = txt;
+      toast('تعذّر جلب المصدر — تحقق من الرابط أو الاتصال', 3200);
+    });
+  }
+
+  function refreshOne(id, btn, silent) {
+    var src = null;
+    S.sources.forEach(function (s) { if (s.id === id) src = s; });
+    if (!src) return Promise.resolve(false);
+    var txt = '';
+    if (btn) { txt = btn.textContent; btn.disabled = true; btn.textContent = '...'; }
+    return fetchSourceList(src).then(function (list) {
+      if (!list.length) throw new Error('empty');
+      src.count = list.length;
+      src.updatedAt = Date.now();
+      saveSources();
+      lsSet(K.srcCache + id, packList(list));
+      rebuildUser();
+      rebuildIndex();
+      if (!silent) { toast('تم تحديث «' + src.name + '» — ' + list.length + ' قناة', 2400); render(); }
+      return true;
+    }).catch(function () {
+      if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = txt || 'تحديث'; }
+      if (!silent) toast('تعذّر تحديث «' + src.name + '»', 2400);
+      return false;
+    });
+  }
+
+  function refreshAll(btn) {
+    var txt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'جاري التحديث...';
+    toast('جاري تحديث المصادر...', 1500);
+    var fail = 0;
+    return loadBuiltin(true).then(function () {
+      var chain = Promise.resolve();
+      S.sources.slice().forEach(function (s) {
+        chain = chain.then(function () {
+          return refreshOne(s.id, null, true).then(function (ok) { if (!ok) fail++; });
+        });
+      });
+      return chain;
+    }).then(function () {
+      rebuildUser();
+      rebuildIndex();
+      if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = txt; }
+      render();
+      toast('تم التحديث' + (fail ? ' — تعذّر جلب ' + fail + ' مصدر' : ''), 2600);
+    });
+  }
+
+  function delSource(id) {
+    var src = null;
+    S.sources.forEach(function (s) { if (s.id === id) src = s; });
+    if (!src) return;
+    if (!confirm('حذف المصدر «' + src.name + '» وقنواته؟')) return;
+    S.sources = S.sources.filter(function (s) { return s.id !== id; });
+    saveSources();
+    try { localStorage.removeItem(K.srcCache + id); } catch (e) { /* ignore */ }
+    rebuildUser();
+    rebuildIndex();
+    toast('تم حذف المصدر');
+    render();
+  }
+
+  function clearAllData() {
+    if (!confirm('سيتم مسح المفضلة والسجل والمصادر المضافة وإعادة التطبيق للحالة الافتراضية. متابعة؟')) return;
+    try {
+      var keys = [];
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (k && k.indexOf('nl_') === 0) keys.push(k);
+      }
+      keys.forEach(function (k) { localStorage.removeItem(k); });
+    } catch (e) { /* ignore */ }
+    S.sources = []; S.favs = new Set(); S.hist = []; S.user = [];
+    rebuildIndex();
+    applyTheme('violet');
+    toast('تمت إعادة الضبط');
+    render();
+  }
+
+  function handleAction(act, el) {
+    switch (act) {
+      case 'tab': switchView(el.dataset.tab); break;
+      case 'go-cat':
+        S.cat = el.dataset.cat || 'all';
+        S.query = ''; S.limit = 60;
+        switchView('channels');
+        break;
+      case 'more':
+        S.limit += 60;
+        updateChannelsGrid();
+        break;
+      case 'clear-q':
+        S.query = ''; S.limit = 60;
+        var q = $('#ch-q');
+        if (q) { q.value = ''; q.focus(); }
+        var c = $('.search-box .clear');
+        if (c) c.style.display = 'none';
+        updateChannelsGrid();
+        break;
+      case 'reset-filters':
+        S.query = ''; S.cat = 'all'; S.limit = 60;
+        render();
+        break;
+      case 'reload-cat':
+        S.bootErr = '';
+        loadBuiltin(true).then(function () {
+          rebuildUser();
+          rebuildIndex();
+          S.ready = true;
+          render();
+        });
+        break;
+      case 'load-matches': loadMatches(true); break;
+      case 'add-source': onAddSource(el); break;
+      case 'refresh-all': refreshAll(el); break;
+      case 'refresh-source': refreshOne(el.dataset.id, el, false); break;
+      case 'del-source': delSource(el.dataset.id); break;
+      case 'set-theme': setTheme(el.dataset.theme); break;
+      case 'clear-history':
+        if (confirm('مسح سجل المشاهدة؟')) { S.hist = []; saveHist(); toast('تم مسح سجل المشاهدة'); render(); }
+        break;
+      case 'clear-history-soft':
+        S.hist = []; saveHist(); toast('تم مسح سجل المشاهدة'); render();
+        break;
+      case 'clear-favs':
+        if (confirm('مسح جميع القنوات من المفضلة؟')) { S.favs = new Set(); saveFavs(); toast('تم مسح المفضلة'); render(); }
+        break;
+      case 'clear-all-data': clearAllData(); break;
+    }
+  }
+
+  function onViewClick(e) {
+    var t = e.target.closest('[data-open],[data-act],[data-cat],[data-tab]');
+    if (!t) return;
+    if (t.dataset.open) {
+      var ch = S.byId.get(t.dataset.open);
+      if (ch) openChannel(ch, filterChannels());
+      return;
+    }
+    if (t.dataset.act) { handleAction(t.dataset.act, t); return; }
+    if (t.dataset.cat !== undefined) {
+      S.cat = t.dataset.cat;
+      S.query = ''; S.limit = 60;
+      S.view = 'channels';
+      window.scrollTo(0, 0);
+      render();
+      return;
+    }
+    if (t.dataset.tab) switchView(t.dataset.tab);
+  }
+
+  function onViewInput(e) {
+    if (e.target && e.target.id === 'ch-q') {
+      S.query = e.target.value;
+      S.limit = 60;
+      var c = $('.search-box .clear');
+      if (c) c.style.display = S.query ? '' : 'none';
+      updateChannelsGrid();
+    }
+  }
+
+  /* ================= theme ================= */
+
+  function currentTheme() {
+    var t = 'violet';
+    try { t = localStorage.getItem(K.theme) || 'violet'; } catch (e) { /* ignore */ }
+    return THEMES.some(function (x) { return x.id === t; }) ? t : 'violet';
+  }
+  function applyTheme(t) {
+    if (t === 'violet') document.body.removeAttribute('data-theme');
+    else document.body.dataset.theme = t;
+  }
+  function setTheme(t) {
+    if (!THEMES.some(function (x) { return x.id === t; })) return;
+    try { localStorage.setItem(K.theme, t); } catch (e) { /* ignore */ }
+    applyTheme(t);
+    $$('.swatch').forEach(function (s) { s.classList.toggle('on', s.dataset.theme === t); });
+    toast('تم تغيير المظهر');
+  }
+
+  /* ================= player ================= */
+
+  function curStreams() { return P.ch ? P.ch.streams : []; }
+
+  function looksHls(u) {
+    var path = String(u).split('?')[0].toLowerCase();
+    if (/\.m3u8?$/.test(path)) return true;
+    if (/\.(mp4|webm|mkv|ts|mpegts|flv|mp3|aac)$/.test(path)) return false;
+    return true;
+  }
+
+  function setLoading(on) {
+    var el = $('#p-loading');
+    if (el) el.classList.toggle('hidden', !on);
+  }
+  function showErr(msg) {
+    setLoading(false);
+    var t = $('#p-error-txt'); if (t) t.textContent = msg;
+    var e = $('#p-error'); if (e) e.classList.remove('hidden');
+  }
+  function hideErr() {
+    var e = $('#p-error'); if (e) e.classList.add('hidden');
+  }
+  function updatePlayIcon() {
+    var v = $('#video');
+    var ico = $('#p-play-ico');
+    if (!ico || !v) return;
+    ico.innerHTML = (P.ch && !v.paused && !v.ended) ? '<path d="M8 5v14M16 5v14" stroke-width="3"/>' : '<path d="M8 5v14l11-7z"/>';
+  }
+  function updateMuteIcon() {
+    var v = $('#video');
+    var ico = $('#p-mute-ico');
+    if (!ico || !v) return;
+    ico.innerHTML = v.muted
+      ? '<path d="M4 9v6h4l5 4V5L8 9z"/><path d="M17 9l5 6M22 9l-5 6"/>'
+      : '<path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12"/>';
+  }
+
+  function updatePlayerHead() {
+    if (!P.ch) return;
+    var n = $('#p-name'); if (n) n.textContent = P.ch.name;
+    var s = $('#p-sub'); if (s) s.textContent = [P.ch.cat, P.ch.country].filter(Boolean).join(' • ') || 'بث مباشر';
+    var l = $('#p-logo'); if (l) l.innerHTML = logoHtml(P.ch.name, P.ch.logo);
+    var f = $('#p-fav'); if (f) f.classList.toggle('on', S.favs.has(P.ch.id));
+  }
+
+  function renderDrawer() {
+    var q = norm(P.drawerQ || '');
+    var list = S.channels.filter(function (c) { return !q || c._qn.indexOf(q) !== -1 || norm(c.cat).indexOf(q) !== -1; });
+    var title = $('#p-drawer-title');
+    if (title) title.textContent = 'القنوات (' + list.length + ')';
+    var box = $('#p-drawer-list');
+    if (!box) return;
+    var shown = list.slice(0, 600);
+    var html = shown.map(function (c) {
+      return '<button class="d-item' + (P.ch && P.ch.id === c.id ? ' on' : '') + '" data-dch="' + esc(c.id) + '">' +
+        '<span class="d-logo">' + logoHtml(c.name, c.logo) + '</span>' +
+        '<span class="d-txt"><b>' + esc(c.name) + '</b><span>' + esc([c.cat, c.country].filter(Boolean).join(' • ') || 'قناة') + '</span></span>' +
+        '</button>';
+    }).join('');
+    if (list.length > shown.length) {
+      html += '<p class="hint" style="text-align:center">اكتب للبحث للوصول لباقي القنوات (' + (list.length - shown.length) + ')</p>';
+    }
+    box.innerHTML = html || '<div class="empty" style="padding:24px 8px"><p>لا توجد نتائج</p></div>';
+  }
+
+  function openDrawer() {
+    var d = $('#p-drawer');
+    if (!d) return;
+    d.classList.remove('hidden');
+    P.drawerOpen = true;
+    renderDrawer();
+  }
+  function closeDrawer() {
+    var d = $('#p-drawer');
+    if (d) d.classList.add('hidden');
+    P.drawerOpen = false;
+  }
+
+  function stopPlayback() {
+    clearTimeout(P.wd);
+    P.wd = null;
+    clearTimeout(P.rb);
+    P.rb = null;
+    if (P.hls) { try { P.hls.destroy(); } catch (e) { /* ignore */ } P.hls = null; }
+    var v = $('#video');
+    if (v) {
+      try { v.pause(); } catch (e) { /* ignore */ }
+      v.removeAttribute('src');
+      try { v.load(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function tryPlay() {
+    var v = $('#video');
+    if (!v) return;
+    try {
+      var pr = v.play();
+      if (pr && pr.then) pr.then(updatePlayIcon, updatePlayIcon);
+    } catch (e) { /* ignore */ }
+  }
+
+  function loadStream() {
+    stopPlayback();
+    hideErr();
+    setLoading(true);
+    var streams = curStreams();
+    if (!streams.length) { showErr('لا يوجد مصدر بث لهذه القناة'); return; }
+    if (P.si >= streams.length) P.si = 0;
+    var st = streams[P.si];
+    var v = $('#video');
+
+    P.gen++;
+    var g = P.gen;
+    P.curGen = g;
+    P.mediaRec = false;
+    P.playing = false;
+
+    function fail() {
+      if (g !== P.gen || !P.open) return;
+      failStream(g);
+    }
+
+    P.wd = setTimeout(function () {
+      if (g === P.gen && !P.playing) failStream(g);
+    }, 15000);
+
+    var hlsUrl = looksHls(st.u);
+    if (hlsUrl && window.Hls && window.Hls.isSupported()) {
+      P.mode = 'hls';
+      var cfg = {
+        enableWorker: true,
+        lowLatencyMode: false,
+        backBufferLength: 30,
+        maxBufferLength: 24,
+        startLevel: -1,
+        capLevelToPlayerSize: true,
+        manifestLoadingTimeOut: 15000,
+        manifestLoadingMaxRetry: 1,
+        manifestLoadingRetryDelay: 700,
+        levelLoadingTimeOut: 15000,
+        levelLoadingMaxRetry: 1,
+        fragLoadingTimeOut: 25000,
+        fragLoadingMaxRetry: 2,
+        fragLoadingRetryDelay: 700
+      };
+      if (st.ua || st.rf) {
+        cfg.xhrSetup = function (xhr) {
+          try {
+            if (st.rf) xhr.setRequestHeader('Referer', st.rf);
+            if (st.ua) xhr.setRequestHeader('User-Agent', st.ua);
+          } catch (e) { /* forbidden header in browser */ }
+        };
+      }
+      var hls = new window.Hls(cfg);
+      P.hls = hls;
+      hls.on(window.Hls.Events.MANIFEST_PARSED, function () {
+        if (g !== P.gen) return;
+        tryPlay();
+      });
+      hls.on(window.Hls.Events.ERROR, function (evt, data) {
+        if (g !== P.gen) return;
+        if (!data || !data.fatal) return;
+        if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && !P.mediaRec) {
+          P.mediaRec = true;
+          try { hls.recoverMediaError(); return; } catch (e) { /* fall through */ }
+        }
+        fail();
+      });
+      hls.attachMedia(v);
+      hls.loadSource(st.u);
+    } else if (hlsUrl && v.canPlayType('application/vnd.apple.mpegurl')) {
+      P.mode = 'native';
+      v.src = st.u;
+      tryPlay();
+    } else {
+      P.mode = 'direct';
+      v.src = st.u;
+      tryPlay();
+    }
+  }
+
+  function failStream(g) {
+    if (g !== P.gen || !P.open) return;
+    P.gen++;
+    clearTimeout(P.wd);
+    P.wd = null;
+    clearTimeout(P.rb);
+    P.rb = null;
+    setLoading(false);
+    if (P.hls) { try { P.hls.destroy(); } catch (e) { /* ignore */ } P.hls = null; }
+    var v = $('#video');
+    if (v) {
+      try { v.pause(); } catch (e) { /* ignore */ }
+      v.removeAttribute('src');
+      try { v.load(); } catch (e) { /* ignore */ }
+    }
+    var n = curStreams().length;
+    if (n > 1 && P.si < n - 1) {
+      P.si++;
+      loadStream();
+      return;
+    }
+    if (P.passes < 1) {
+      P.passes++;
+      P.si = 0;
+      loadStream();
+      return;
+    }
+    showErr('تعذّر تشغيل «' + (P.ch ? P.ch.name : '') + '» حاليًا. جرّب مصدرًا آخر أو قناة أخرى.');
+  }
+
+  function openChannel(ch, list) {
+    if (!ch) return;
+    P.ch = ch;
+    P.list = (list && list.length) ? list : S.channels;
+    P.si = 0;
+    P.passes = 0;
+    if (!P.open) {
+      P.open = true;
+      var pl = $('#player');
+      pl.classList.remove('hidden');
+      pl.setAttribute('aria-hidden', 'false');
+      document.body.style.overflow = 'hidden';
+      if (!(history.state && history.state.nlPlayer)) {
+        try { history.pushState({ nlPlayer: true }, ''); P.pushed = true; } catch (e) { /* ignore */ }
+      }
+      requestWake();
+    }
+    addHistory(ch.id);
+    updatePlayerHead();
+    updateMuteIcon();
+    closeDrawer();
+    loadStream();
+  }
+
+  function nextChannel() {
+    if (!P.ch) return;
+    var list = (P.list && P.list.length) ? P.list : S.channels;
+    if (list.length < 2) { toast('لا توجد قناة أخرى في القائمة'); return; }
+    var idx = -1;
+    for (var i = 0; i < list.length; i++) { if (list[i].id === P.ch.id) { idx = i; break; } }
+    var next = list[(idx + 1) % list.length];
+    openChannel(next, list);
+  }
+
+  function closePlayer(fromPop) {
+    if (!P.open) return;
+    P.open = false;
+    P.gen++;
+    stopPlayback();
+    closeDrawer();
+    var pl = $('#player');
+    pl.classList.add('hidden');
+    pl.setAttribute('aria-hidden', 'true');
+    document.body.style.overflow = '';
+    releaseWake();
+    var fe = document.fullscreenElement || document.webkitFullscreenElement;
+    if (fe) {
+      var exit = document.exitFullscreen || document.webkitExitFullscreen;
+      if (exit) { try { var r = exit.call(document); if (r && r.catch) r.catch(function () {}); } catch (e) { /* ignore */ } }
+    }
+    P.ch = null;
+    P.list = [];
+    P.si = 0;
+    if (!fromPop && P.pushed) {
+      P.pushed = false;
+      try { history.back(); } catch (e) { /* ignore */ }
+    } else {
+      P.pushed = false;
+    }
+    render();
+  }
+
+  function requestWake() {
+    try {
+      if (navigator.wakeLock && !P.wake) {
+        navigator.wakeLock.request('screen').then(function (wl) {
+          P.wake = wl;
+          try { wl.addEventListener('release', function () { P.wake = null; }); } catch (e) { /* ignore */ }
+        }).catch(function () {});
+      }
+    } catch (e) { /* ignore */ }
+  }
+  function releaseWake() {
+    try { if (P.wake) { P.wake.release(); P.wake = null; } } catch (e) { /* ignore */ }
+  }
+
+  function toggleFull() {
+    var el = $('#player');
+    var v = $('#video');
+    var isFs = document.fullscreenElement || document.webkitFullscreenElement;
+    if (isFs) {
+      var exit = document.exitFullscreen || document.webkitExitFullscreen;
+      if (exit) { try { var r = exit.call(document); if (r && r.catch) r.catch(function () {}); } catch (e) { /* ignore */ } }
+      return;
+    }
+    if (el.requestFullscreen) {
+      el.requestFullscreen().then(function () {
+        try { if (screen.orientation && screen.orientation.lock) { var lr = screen.orientation.lock('landscape'); if (lr && lr.catch) lr.catch(function () {}); } } catch (e) { /* ignore */ }
+      }).catch(function () {});
+    } else if (el.webkitRequestFullscreen) {
+      try { el.webkitRequestFullscreen(); } catch (e) { /* ignore */ }
+    } else if (v.webkitEnterFullscreen) {
+      try { v.webkitEnterFullscreen(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function bindPlayer() {
+    var v = $('#video');
+    if (!v) return;
+
+    v.addEventListener('playing', function () {
+      P.playing = true;
+      clearTimeout(P.wd);
+      P.wd = null;
+      clearTimeout(P.rb);
+      P.rb = null;
+      setLoading(false);
+      hideErr();
+      P.passes = 0;
+      updatePlayIcon();
+    });
+    v.addEventListener('waiting', function () {
+      if (!P.open || !P.ch) return;
+      if ($('#p-error').classList.contains('hidden')) setLoading(true);
+      P.playing = false;
+      clearTimeout(P.rb);
+      var g = P.curGen;
+      P.rb = setTimeout(function () {
+        if (P.open && g === P.gen && g === P.curGen && !P.playing) failStream(P.curGen);
+      }, 25000);
+    });
+    v.addEventListener('play', updatePlayIcon);
+    v.addEventListener('pause', updatePlayIcon);
+    v.addEventListener('volumechange', updateMuteIcon);
+    v.addEventListener('error', function () {
+      if (P.open && P.ch && P.mode !== 'hls') failStream(P.curGen);
+    });
+
+    $('#p-close').addEventListener('click', function () { closePlayer(false); });
+    $('#p-fav').addEventListener('click', function () {
+      if (!P.ch) return;
+      toggleFav(P.ch.id);
+      updatePlayerHead();
+      toast(S.favs.has(P.ch.id) ? 'أُضيفت إلى المفضلة' : 'أُزيلت من المفضلة', 1400);
+    });
+    $('#p-play').addEventListener('click', function () {
+      var vid = $('#video');
+      if (vid.paused) tryPlay(); else vid.pause();
+    });
+    $('#p-mute').addEventListener('click', function () {
+      var vid = $('#video');
+      vid.muted = !vid.muted;
+      updateMuteIcon();
+    });
+    $('#p-reload').addEventListener('click', function () {
+      P.passes = 0;
+      if (P.si >= curStreams().length) P.si = 0;
+      loadStream();
+      toast('جاري إعادة التحميل', 1200);
+    });
+    $('#p-full').addEventListener('click', toggleFull);
+    $('#p-list').addEventListener('click', function () {
+      if (P.drawerOpen) closeDrawer(); else openDrawer();
+    });
+    $('#p-drawer-close').addEventListener('click', closeDrawer);
+    $('#p-drawer-q').addEventListener('input', function (e) {
+      P.drawerQ = e.target.value;
+      renderDrawer();
+    });
+    $('#p-drawer-list').addEventListener('click', function (e) {
+      var b = e.target.closest('[data-dch]');
+      if (!b) return;
+      var ch = S.byId.get(b.dataset.dch);
+      closeDrawer();
+      if (ch) openChannel(ch, S.channels);
+    });
+    $('#p-retry').addEventListener('click', function () {
+      P.passes = 0;
+      P.si = 0;
+      loadStream();
+    });
+    $('#p-next-stream').addEventListener('click', function () {
+      var n = curStreams().length;
+      P.passes = 0;
+      if (n > 1) P.si = (P.si + 1) % n;
+      loadStream();
+    });
+    $('#p-next-ch').addEventListener('click', nextChannel);
+
+    window.addEventListener('popstate', function () {
+      if (!P.open) { P.pushed = false; return; }
+      if (P.drawerOpen) {
+        closeDrawer();
+        try { history.pushState({ nlPlayer: true }, ''); P.pushed = true; } catch (e) { /* ignore */ }
+        return;
+      }
+      closePlayer(true);
+    });
+
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible' && P.open) requestWake();
+    });
+
+    document.addEventListener('keydown', function (e) {
+      if (!P.open) return;
+      var tag = (e.target && e.target.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'select' || tag === 'textarea') {
+        if (e.key === 'Escape') closeDrawer();
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (P.drawerOpen) closeDrawer(); else closePlayer(false);
+      } else if (e.key === ' ' || e.code === 'Space') {
+        e.preventDefault();
+        $('#p-play').click();
+      } else if (e.key === 'm' || e.key === 'M') {
+        $('#p-mute').click();
+      } else if (e.key === 'f' || e.key === 'F') {
+        toggleFull();
+      } else if (e.key === 'ArrowDown' || e.key === 'PageDown') {
+        e.preventDefault();
+        nextChannel();
+      }
+    });
+  }
+
+  /* ================= boot ================= */
+
+  function bindStatic() {
+    $('#tabbar').addEventListener('click', function (e) {
+      var b = e.target.closest('.tab');
+      if (b) switchView(b.dataset.tab);
+    });
+    $('#btn-search').addEventListener('click', function () {
+      if (S.view !== 'channels') { S.cat = 'all'; switchView('channels'); }
+      var q = $('#ch-q');
+      if (q) { q.focus(); try { q.setSelectionRange(q.value.length, q.value.length); } catch (e) {} }
+    });
+    $('#btn-settings').addEventListener('click', function () { switchView('settings'); });
+    var view = $('#view');
+    view.addEventListener('click', onViewClick);
+    view.addEventListener('input', onViewInput);
+    bindPlayer();
+  }
+
+  function registerSW() {
+    try {
+      if (window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()) return;
+    } catch (e) { /* ignore */ }
+    if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+      navigator.serviceWorker.register('sw.js').catch(function () {});
+    }
+  }
+
+  function hydrateMissing() {
+    var chain = Promise.resolve();
+    S.sources.slice().forEach(function (src) {
+      if (lsRaw(K.srcCache + src.id)) return;
+      chain = chain.then(function () {
+        return fetchSourceList(src).then(function (list) {
+          if (!list.length) return;
+          src.count = list.length;
+          saveSources();
+          lsSet(K.srcCache + src.id, packList(list));
+        }).catch(function () {});
+      });
+    });
+    return chain.then(function () {
+      rebuildUser();
+      rebuildIndex();
+      render();
+    });
+  }
+
+  function boot() {
+    applyTheme(currentTheme());
+    loadFavs();
+    loadHist();
+    loadSources();
+    bindStatic();
+    render();
+    loadBuiltin(false).then(function () {
+      rebuildUser();
+      rebuildIndex();
+      S.ready = true;
+      render();
+      registerSW();
+      var missing = false;
+      try {
+        missing = S.sources.some(function (s) { return !localStorage.getItem(K.srcCache + s.id); });
+      } catch (e) { /* ignore */ }
+      if (missing) hydrateMissing();
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();
